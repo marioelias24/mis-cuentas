@@ -3,7 +3,7 @@
  * Mis cuentas: registro de gastos y cierre mensual.
  * Los datos se guardan solo en este dispositivo (localStorage). No hay servidor.
  */
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 const KEY = 'mis-cuentas:v1';
 let hoyFijo = null; // solo para pruebas
 
@@ -719,6 +719,13 @@ function vInicio() {
   if (meta) out.push(meta);
   const anio = graficoAnio();
   if (anio) out.push(seccion(S.meta.titulo || 'Lo que debes en tarjetas', anio));
+  else if (S.plan.length) {
+    // Sin meta en los datos no hay gráfico del año: se dice qué falta.
+    out.push(el('button', { class: 'alerta-fila info', type: 'button', onclick: () => irA('ajustes') },
+      icono('flag'),
+      el('span', null, el('b', null, 'Tu meta y el gráfico del año'), el('small', null, 'Aparecen cuando importas el plan que trae la meta. Ve a Ajustes → Importar una copia.')),
+      icono('chevron-right', 'flecha')));
+  }
 
   // Cómo cierra el mes
   const hechos = c.pagos.filter(x => x.estado === 'listo').length;
