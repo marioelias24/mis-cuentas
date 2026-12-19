@@ -1,28 +1,24 @@
 <!DOCTYPE html>
-<html lang="es">
+<html lang="es" data-tema="fresco">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#1f6f5c">
+<meta name="theme-color" content="#f2f4f8">
 <meta name="description" content="Registro de gastos y cierre mensual. Los datos se quedan en tu teléfono.">
 <title>Mis cuentas</title>
+<script>try { document.documentElement.dataset.tema = localStorage.getItem('mis-cuentas:v1:tema') || 'fresco'; } catch (e) {}</script>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="preload" href="fonts/nunito.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<header class="barra"><h1>Mis cuentas</h1></header>
 <main id="vista"></main>
-<button id="btn-nuevo" class="fab" type="button" aria-label="Registrar movimiento">+</button>
-<nav class="tabs" aria-label="Secciones">
-  <button type="button" data-tab="inicio">Inicio</button>
-  <button type="button" data-tab="movs">Movimientos</button>
-  <button type="button" data-tab="plan">Plan</button>
-  <button type="button" data-tab="respaldo">Respaldo</button>
-</nav>
+<nav class="tabs" aria-label="Secciones"></nav>
 <dialog id="dlg"></dialog>
 <div id="toast" role="status" aria-live="polite"></div>
+<script src="iconos.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
