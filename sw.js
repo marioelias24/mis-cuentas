@@ -1,5 +1,5 @@
 // Guarda la app para que abra sin internet. Primero intenta la red, para recibir las actualizaciones.
-const CACHE = 'mis-cuentas-1.1.0';
+const CACHE = 'mis-cuentas-1.2.0';
 const ARCHIVOS = ['./', './index.html', './app.js', './iconos.js', './styles.css', './fonts/nunito.woff2', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];
 
 self.addEventListener('install', e => {

@@ -3,7 +3,7 @@
  * Mis cuentas: registro de gastos y cierre mensual.
  * Los datos se guardan solo en este dispositivo (localStorage). No hay servidor.
  */
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const KEY = 'mis-cuentas:v1';
 let hoyFijo = null; // solo para pruebas
 
@@ -75,6 +75,7 @@ function estadoNuevo() {
 
 function normalizar(s) {
   for (const k of ['cuentas', 'categorias', 'plan', 'deudas', 'metas', 'movs']) if (!Array.isArray(s[k])) s[k] = [];
+  if (!s.meta || typeof s.meta !== 'object' || !Array.isArray(s.meta.series)) s.meta = null;
   if (!s.inicio) s.inicio = hoyISO();
   return s;
 }
@@ -164,7 +165,8 @@ function cierre(p) {
   }));
   const presupuesto = suma(cats, x => x.presupuesto);
   const presupuestoMes = suma(S.categorias.filter(x => x.tipo === 'gasto'), x => Number(x.presupuesto) || 0);
-  const maximo = r2(ingPlan + ingExtra - pagPlan - pagExtra - apartado);
+  const paraMeta = apartadoMeta(p, pagos, sinPlan);
+  const maximo = r2(ingPlan + ingExtra - pagPlan - pagExtra - apartado - paraMeta);
   const queda = r2(maximo - gastado);
   const restante = p < actual ? 0 : suma(cats, x => Math.max(0, x.presupuesto - x.gastado));
   const gastoProy = r2(gastado + restante);
@@ -179,11 +181,27 @@ function cierre(p) {
     if (transcurridos >= 7) ritmo = r2(gastado / transcurridos * (diasDelMes(p) - desde + 1));
   }
   return {
-    p, items, ingPlan, pagPlan, ingExtra, pagExtra, apartado, gastado, cats, presupuesto, presupuestoMes, factor,
+    p, items, ingPlan, pagPlan, ingExtra, pagExtra, apartado, paraMeta, gastado, cats, presupuesto, presupuestoMes, factor,
     maximo, queda, restante, gastoProy, final, diasRest, porDia, ritmo,
     pasado: p < actual, futuro: p > actual,
     pagos,
   };
+}
+
+// Lo ganado por fuera se aparta primero para el abono extra a las tarjetas que pide la meta del mes,
+// hasta que ese abono se haga. Así no aparece como plata para gastar.
+function apartadoMeta(p, pagos, sinPlan) {
+  const M = S.meta;
+  const metaPagos = M && M.pagos && M.pagos[p];
+  if (!metaPagos || !M.categoriaExtra) return 0;
+  const tj = M.tarjetas || S.cuentas.filter(c => c.tipo === 'tarjeta').map(c => c.id);
+  const deTarjeta = pagos.filter(x => tj.includes(x.it.destino));
+  const base = suma(deTarjeta, x => x.monto);
+  const abono = Math.max(0, suma(Object.values(metaPagos), v => Number(v) || 0) - base);
+  const yaAbonado = suma(sinPlan.filter(m => m.tipo === 'pago' && tj.includes(m.destino)), m => m.monto)
+    + suma(deTarjeta, x => Math.max(0, x.hecho - x.monto));
+  const ganado = suma(sinPlan.filter(m => m.tipo === 'ingreso' && m.categoria === M.categoriaExtra), m => m.monto);
+  return r2(Math.max(0, Math.min(ganado, abono - yaAbonado)));
 }
 
 function atrasados() {
@@ -416,36 +434,7 @@ function filaMov(m) {
   });
 }
 
-// ---------- gráfico del mes ----------
-// Gasto acumulado contra el tope y el presupuesto; pagos fijos hechos contra la meta. Un eje de días para los dos.
-function datosGrafico(c) {
-  const p = c.p;
-  if (p < mesDe(S.inicio)) return null;
-  const nd = diasDelMes(p);
-  const d0 = mesDe(S.inicio) === p ? Number(S.inicio.slice(8)) : 1;
-  const n = nd - d0 + 1;
-  const hasta = c.pasado ? nd : c.futuro ? d0 - 1 : Number(hoyISO().slice(8));
-  const dia = f => (mesDe(f) < p ? d0 : mesDe(f) > p ? nd : Math.min(nd, Math.max(d0, Number(f.slice(8, 10)))));
-  const gastos = S.movs.filter(m => m.tipo === 'gasto' && mesDe(m.fecha) === p);
-  const ids = new Set(c.pagos.map(x => x.it.id));
-  const pagados = S.movs.filter(m => m.plan && ids.has(m.plan) && m.periodo === p);
-  const dias = [];
-  let g = 0, pg = 0, mt = 0, venc = 0;
-  for (let d = d0; d <= nd; d++) {
-    venc = mt; // lo que vencía antes de este día
-    g += suma(gastos.filter(m => dia(m.fecha) === d), m => m.monto);
-    pg += suma(pagados.filter(m => dia(m.fecha) === d), m => m.monto);
-    mt += suma(c.pagos.filter(x => Number(x.fecha.slice(8)) === d), x => x.monto);
-    dias.push({
-      d, real: d <= hasta, gastado: r2(g), pagado: r2(pg), meta: r2(mt),
-      atraso: d <= hasta ? r2(Math.max(0, venc - pg)) : 0,
-      pres: r2(c.presupuesto * (d - d0 + 1) / n),
-    });
-  }
-  return { p, nd, d0, n, hasta, dias, tope: c.maximo, presupuesto: c.presupuesto, meta: r2(mt) };
-}
-
-// Escala de lo a hi con marcas redondas dentro de ese rango.
+// ---------- meta y gráfico del año ----------
 function ticksY(lo, hi, n) {
   const bruto = (hi - lo) / n || 1;
   const pot = Math.pow(10, Math.floor(Math.log10(bruto)));
@@ -455,6 +444,7 @@ function ticksY(lo, hi, n) {
   return { lo, hi, t };
 }
 const dineroEje = v => (v < 0 ? '−' : '') + '$' + Math.abs(Math.round(v)).toLocaleString('en-US');
+const dinero0 = v => (v < -0.5 ? '−' : '') + '$' + Math.abs(Math.round(v)).toLocaleString('en-US');
 
 function sv(tag, attrs, ...hijos) {
   const e = document.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -463,162 +453,194 @@ function sv(tag, attrs, ...hijos) {
   return e;
 }
 
-function graficoMes(c) {
-  const D = datosGrafico(c);
-  if (!D) return null;
-  const reales = D.dias.filter(x => x.real);
-  const ult = reales[reales.length - 1];
-  // Ancho útil de la tarjeta: el de la pantalla menos los márgenes de main (16 + 16) y de la tarjeta (18 + 18).
-  const W = Math.round(Math.max(260, Math.min(560, (vista.clientWidth || 360) - 68)));
-  const t1 = ticksY(Math.min(0, D.tope * 1.15), Math.max(10, D.tope, D.presupuesto, ult ? ult.gastado : 0) * 1.15, 3);
-  const t2 = ticksY(0, Math.max(10, D.meta, ult ? ult.pagado : 0) * 1.15, 2);
-  const ML = 10 + Math.max(...[...t1.t, ...t2.t].map(v => dineroEje(v).length)) * 6.4;
-  const MR = 2;
-  const T1 = 30, B1 = 148, T2 = 190, B2 = 258, H = 284;
-  const x0 = ML, x1 = W - MR;
-  const slot = (x1 - x0) / D.n;
-  const xIni = i => x0 + i * slot;
-  const xMed = i => x0 + (i + 0.5) * slot;
-  const escala = (e, top, bot) => v => bot - (v - e.lo) / (e.hi - e.lo) * (bot - top);
-  const y1 = escala(t1, T1, B1);
-  const y2 = escala(t2, T2, B2);
-  const iHoy = c.pasado || c.futuro ? -1 : D.hasta - D.d0;
-  const hijos = [];
-  const texto = (x, y, t, cls, ancla) => sv('text', { x, y, class: cls, 'text-anchor': ancla || 'start' }, t);
+const mesCorto = k => { const t = MESES[Number(k.slice(5)) - 1].slice(0, 3); return t[0].toUpperCase() + t.slice(1); };
 
-  // Títulos con el número que importa
-  const gHoy = ult ? ult.gastado : 0;
-  const pHoy = ult ? ult.pagado : 0;
-  hijos.push(texto(0, 14, 'Gasto del día a día', 'g-tit'), texto(W, 14, `${dinero(gHoy)} de ${dinero(D.tope)}`, 'g-sub', 'end'));
-  hijos.push(texto(0, T2 - 16, 'Pagos fijos', 'g-tit'), texto(W, T2 - 16, `${dinero(pHoy)} de ${dinero(D.meta)}`, 'g-sub', 'end'));
+// La meta del año viene en los datos (S.meta): series por escenario, pagos y negocios por fuera de cada mes.
+const mesesMeta = () => (S.meta && S.meta.series && S.meta.series[0] ? Object.keys(S.meta.series[0].valores).sort() : []);
 
-  // Rejilla y ejes
-  for (const [e, y] of [[t1, y1], [t2, y2]]) {
-    for (const v of e.t) {
-      hijos.push(sv('line', { x1: x0, x2: x1, y1: y(v), y2: y(v), class: v === 0 ? 'g-base' : 'g-grid' }));
-      hijos.push(texto(x0 - 6, y(v) + 4, dineroEje(v), 'g-eje', 'end'));
-    }
-  }
+// Lo real: lo que se anotó al cuadrar con el banco y, en el mes en curso, lo que dice la app.
+function realMeta() {
+  if (!S.meta) return {};
+  const r = { ...(S.meta.real || {}) };
+  const hoy = mesDe(hoyISO());
+  const tj = S.cuentas.filter(c => c.tipo === 'tarjeta' && (!S.meta.tarjetas || S.meta.tarjetas.includes(c.id)));
+  if (mesesMeta().includes(hoy) && tj.length) r[hoy] = suma(tj, c => Math.max(0, saldoCuenta(c)));
+  return r;
+}
 
-  // Columnas: gasto acumulado
-  const cw = Math.min(24, slot - 2);
-  D.dias.forEach((x, i) => {
-    if (!x.real || x.gastado <= 0) return;
-    const top = y1(x.gastado), base = y1(0), xl = xMed(i) - cw / 2;
-    const r = Math.min(4, cw / 2, base - top);
-    hijos.push(sv('path', { class: 'g-col', d: `M${xl},${base}V${top + r}Q${xl},${top} ${xl + r},${top}H${xl + cw - r}Q${xl + cw},${top} ${xl + cw},${top + r}V${base}Z` }));
-  });
-
-  // Referencias: tope y ritmo del presupuesto
-  // El tope se rotula a la izquierda y el presupuesto al final de su raya, para que no choquen.
-  const yT = y1(D.tope);
-  hijos.push(sv('line', { x1: x0, x2: x1, y1: yT, y2: yT, class: 'g-ref' }));
-  if (D.presupuesto > 0) {
-    const yP = y1(D.presupuesto);
-    hijos.push(sv('line', { x1: x0, y1: y1(0), x2: x1, y2: yP, class: 'g-ref' }));
-    hijos.push(texto(x1, yP - 5, `Presupuesto ${dinero(D.presupuesto)}`, 'g-lbl', 'end'));
-  }
-  hijos.push(texto(x0 + 4, yT - 5, `Tope ${dinero(D.tope)}`, 'g-lbl'));
-
-  // Pagos: atraso, meta y lo pagado
-  D.dias.forEach((x, i) => {
-    if (x.atraso > 0) hijos.push(sv('rect', { class: 'g-atraso', x: xIni(i), width: slot, y: y2(x.pagado + x.atraso), height: y2(x.pagado) - y2(x.pagado + x.atraso) }));
-  });
-  const escalon = (val, hastaI) => {
-    let d = `M${x0},${y2(val(D.dias[0]))}`;
-    for (let i = 0; i <= hastaI; i++) d += `V${y2(val(D.dias[i]))}H${xIni(i + 1)}`;
-    return d;
+// Avance de la meta en un mes: lo pagado a las tarjetas y lo ganado por fuera.
+function avanceMeta(p) {
+  const M = S.meta;
+  if (!M) return null;
+  const tj = M.tarjetas || S.cuentas.filter(c => c.tipo === 'tarjeta').map(c => c.id);
+  const pagos = S.movs.filter(m => m.tipo === 'pago' && tj.includes(m.destino) && mesDe(m.fecha) === p);
+  const porTarjeta = Object.fromEntries(tj.map(id => [id, suma(pagos.filter(m => m.destino === id), m => m.monto)]));
+  const metaPagos = (M.pagos && M.pagos[p]) || {};
+  const metaExtra = Number((M.extra && M.extra[p]) || 0);
+  const ganado = suma(S.movs.filter(m => m.tipo === 'ingreso' && m.categoria === M.categoriaExtra && mesDe(m.fecha) === p), m => m.monto);
+  const dias = diasDelMes(p);
+  const hoy = hoyISO();
+  const diaHoy = mesDe(hoy) === p ? Number(hoy.slice(8)) : p < mesDe(hoy) ? dias : 0;
+  return {
+    p, tj, porTarjeta, metaPagos,
+    pagado: suma(pagos, m => m.monto), metaTotal: suma(Object.values(metaPagos), v => Number(v) || 0),
+    metaExtra, ganado, diario: r2(metaExtra / dias), aHoy: r2(metaExtra * diaHoy / dias),
   };
-  if (D.meta > 0) {
-    hijos.push(sv('path', { class: 'g-ref', d: escalon(x => x.meta, D.n - 1) }));
-    hijos.push(texto(x1, y2(D.meta) - 5, `Meta ${dinero(D.meta)}`, 'g-lbl', 'end'));
-  } else {
-    hijos.push(texto((x0 + x1) / 2, (T2 + B2) / 2, 'Sin pagos fijos este mes', 'g-lbl', 'middle'));
+}
+
+function tarjetaMeta(p) {
+  const M = S.meta;
+  if (!M) return null;
+  const conMeta = Object.keys({ ...(M.pagos || {}), ...(M.extra || {}) }).sort();
+  if (!conMeta.length || p > conMeta[conMeta.length - 1]) return null;
+  const q = conMeta.includes(p) ? p : conMeta.find(k => k > p);
+  const a = avanceMeta(q);
+  const esActual = q === mesDe(hoyISO());
+  const nombreQ = MESES[Number(q.slice(5)) - 1];
+  const bloque = (ico, titulo, hecho, meta, detalle, extra) => el('div', { class: 'meta-bloque' },
+    burbuja(ico),
+    el('div', { class: 'fila-txt' },
+      el('div', { class: 'cat-cab' }, el('span', null, titulo), el('span', null, `${dinero0(hecho)} de ${dinero0(meta)}`)),
+      barrita(meta > 0 ? hecho / meta : 0),
+      detalle ? el('small', null, detalle) : null,
+      extra || null));
+  const partes = [];
+  if (a.metaTotal > 0) {
+    const detalle = a.tj.filter(id => a.metaPagos[id]).map(id => `${nombreDe(S.cuentas, id).split(' ')[0]}: ${dinero0(a.porTarjeta[id] || 0)} de ${dinero0(a.metaPagos[id])}`).join(' · ');
+    partes.push(bloque('credit-card', 'Pagar a tus tarjetas', a.pagado, a.metaTotal, detalle));
   }
-  if (reales.length) {
-    const iu = reales.length - 1;
-    hijos.push(sv('path', { class: 'g-linea', d: escalon(x => x.pagado, iu) }));
-    hijos.push(sv('circle', { class: 'g-punto', cx: xIni(iu + 1), cy: y2(ult.pagado), r: 4 }));
+  if (a.metaTotal === 0 && a.metaExtra > 0) {
+    partes.push(el('p', { class: 'nota' }, 'Tus tarjetas ya deberían estar en $0. Lo que ganes por fuera va a tu fondo de emergencia.'));
+  }
+  if (a.metaExtra > 0) {
+    let estado = null;
+    if (esActual) {
+      const dif = r2(a.ganado - a.aHoy);
+      estado = el('span', { class: 'etq ' + (dif >= 0 ? 'bien' : 'malo'), style: 'margin-top:6px;align-self:flex-start' },
+        icono(dif >= 0 ? 'circle-check' : 'clock'), dif >= 0 ? 'Vas al día' : `Para ir al día te faltan ${dinero(-dif)}`);
+    }
+    partes.push(bloque('laptop', 'Ganar por fuera', a.ganado, a.metaExtra,
+      `Meta diaria: ${dinero(a.diario)}${esActual ? ` · a hoy deberías llevar ${dinero(a.aHoy)}` : ''}`, estado));
+  }
+  return el('section', { class: 'tarjeta' },
+    el('div', { class: 'sec-tit' }, el('h2', null, 'Tu meta'), el('span', { class: 'etq' }, icono('flag'), M.nombre)),
+    q !== p ? el('p', { class: 'nota' }, `Empieza en ${nombreQ}:`) : el('p', { class: 'nota' }, `En ${nombreQ}:`),
+    partes,
+    el('p', { class: 'nota' }, 'Registra lo que ganes por fuera como ingreso de la categoría ' + `«${nombreDe(S.categorias, M.categoriaExtra) || 'Negocios por fuera'}».`));
+}
+
+function graficoAnio() {
+  const M = S.meta;
+  const meses = mesesMeta();
+  if (!M || meses.length < 2) return null;
+  const series = M.series.map((s, i) => ({ ...s, cls: `s${i + 1}` }));
+  const real = realMeta();
+  const puntosReal = meses.map((k, i) => [i, real[k]]).filter(([, v]) => v != null);
+  const W = Math.round(Math.max(280, Math.min(560, (vista.clientWidth || 360) - 68)));
+  const todos = [...series.flatMap(s => Object.values(s.valores)), ...puntosReal.map(([, v]) => v)];
+  const esc = ticksY(Math.min(0, ...todos), Math.max(10, ...todos) * 1.08, 4);
+  const ML = 8 + Math.max(...esc.t.map(v => dineroEje(v).length)) * 6.4;
+  const MR = 14 + Math.max(...series.map(s => s.nombre.length)) * 6.6;
+  const T = 14, B = 196, H = 222;
+  const x0 = ML, x1 = W - MR;
+  const x = i => x0 + i * (x1 - x0) / (meses.length - 1);
+  const y = v => B - (v - esc.lo) / (esc.hi - esc.lo) * (B - T);
+  const hijos = [];
+  const texto = (px, py, t, cls, ancla) => sv('text', { x: px, y: py, class: cls, 'text-anchor': ancla || 'start' }, t);
+
+  for (const v of esc.t) {
+    hijos.push(sv('line', { x1: x0, x2: x1, y1: y(v), y2: y(v), class: v === 0 ? 'g-base' : 'g-grid' }));
+    hijos.push(texto(x0 - 6, y(v) + 4, dineroEje(v), 'g-eje', 'end'));
+  }
+  // Un mes sí y otro no, desde enero: así no se repite «Dic» al principio y al final.
+  meses.forEach((k, i) => {
+    if (i % 2 === 0) return;
+    hijos.push(texto(x(i), H - 6, mesCorto(k), 'g-eje', 'middle'));
+  });
+
+  // Líneas de cada escenario, con su nombre y su valor al final
+  const finales = [];
+  for (const s of series) {
+    const d = meses.map((k, i) => `${i ? 'L' : 'M'}${x(i)},${y(s.valores[k])}`).join('');
+    hijos.push(sv('path', { d, class: `g-serie ${s.cls}` }));
+    const ult = s.valores[meses[meses.length - 1]];
+    hijos.push(sv('circle', { cx: x1, cy: y(ult), r: 4, class: `g-fin ${s.cls}` }));
+    // Si llega a $0 antes del final, se dice desde cuándo.
+    const cero = ult <= 0.5 ? meses.find(k => s.valores[k] <= 0.5) : null;
+    const valor = cero && cero !== meses[meses.length - 1] ? `$0 desde ${MESES[Number(cero.slice(5)) - 1].slice(0, 3).toLowerCase()}` : dinero0(ult);
+    finales.push({ s, valor, y: y(ult) });
+  }
+  // Etiquetas al final: si quedan muy juntas, se separan lo justo sin salirse del gráfico.
+  const GAP = 30, arriba = T + 4, abajo = H - 16;
+  finales.sort((a, b) => a.y - b.y);
+  for (let i = 1; i < finales.length; i++) finales[i].y = Math.max(finales[i].y, finales[i - 1].y + GAP);
+  if (finales.length && finales[finales.length - 1].y > abajo) {
+    finales[finales.length - 1].y = abajo;
+    for (let i = finales.length - 2; i >= 0; i--) finales[i].y = Math.min(finales[i].y, finales[i + 1].y - GAP);
+  }
+  for (const f of finales) f.y = Math.max(f.y, arriba);
+  for (const f of finales) {
+    hijos.push(texto(x1 + 9, f.y - 1, f.s.nombre, 'g-nom'));
+    hijos.push(texto(x1 + 9, f.y + 13, f.valor, 'g-val'));
   }
 
-  // Eje de días y marca de hoy
-  const xHoy = iHoy >= 0 ? xMed(iHoy) : null;
-  const marcas = [D.d0, ...[5, 10, 15, 20, 25, 30].filter(d => d >= D.d0 + 3 && d <= D.nd)];
-  for (const d of marcas) {
-    const x = xMed(d - D.d0);
-    if (xHoy != null && Math.abs(x - xHoy) < 20) continue;
-    hijos.push(texto(x, H - 8, d, 'g-eje', 'middle'));
-  }
-  if (xHoy != null) {
-    hijos.push(sv('line', { x1: xHoy, x2: xHoy, y1: T1 - 6, y2: B2, class: 'g-hoy' }));
-    hijos.push(texto(xHoy, H - 8, 'hoy', 'g-eje g-fuerte', 'middle'));
+  // Lo real, encima de todo
+  if (puntosReal.length) {
+    if (puntosReal.length > 1) hijos.push(sv('path', { d: puntosReal.map(([i, v], j) => `${j ? 'L' : 'M'}${x(i)},${y(v)}`).join(''), class: 'g-real' }));
+    for (const [i, v] of puntosReal) hijos.push(sv('circle', { cx: x(i), cy: y(v), r: 4.5, class: 'g-real-p' }));
   }
 
-  // Capa para tocar o pasar el puntero
-  const cruz = sv('line', { x1: 0, x2: 0, y1: T1 - 6, y2: B2, class: 'g-cruz', visibility: 'hidden' });
-  const zona = sv('rect', { x: x0, y: T1 - 6, width: x1 - x0, height: B2 - T1 + 6, class: 'g-zona' });
+  const cruz = sv('line', { x1: 0, x2: 0, y1: T, y2: B, class: 'g-cruz', visibility: 'hidden' });
+  const zona = sv('rect', { x: x0 - 8, y: T, width: x1 - x0 + 16, height: B - T, class: 'g-zona' });
   hijos.push(cruz, zona);
   const svg = sv('svg', { viewBox: `0 0 ${W} ${H}`, width: W, height: H, 'aria-hidden': 'true' }, hijos);
 
-  // Lectura del día elegido, debajo del gráfico para no tapar nada. Empieza en hoy (o en el último día del mes).
   const lectura = el('div', { class: 'g-lectura', 'aria-live': 'polite' });
-  const caja = el('div', {
-    class: 'graf', tabindex: '0', role: 'group',
-    'aria-label': `Gasto del día a día: ${dinero(gHoy)} de un tope de ${dinero(D.tope)}. Pagos fijos: ${dinero(pHoy)} de ${dinero(D.meta)}. Usa las flechas para ver cada día.`,
-  }, svg, lectura);
-  const mesCorto = MESES[Number(D.p.slice(5)) - 1].slice(0, 3);
-  const celda = (k, v, cls) => el('div', { class: 'g-celda' }, el('span', null, el('i', { class: 'g-key ' + cls }), k), el('b', null, v));
-  const inicial = iHoy >= 0 ? iHoy : D.n - 1;
+  const nombreLargo = k => `${MESES[Number(k.slice(5)) - 1]} ${k.slice(0, 4)}`;
+  const iHoy = meses.indexOf(mesDe(hoyISO()));
+  // Al abrir muestra el mes en curso; si es el punto de partida, muestra a dónde llegas.
+  const inicial = iHoy > 0 ? iHoy : meses.length - 1;
   let actual = inicial;
   function mostrar(i) {
-    actual = i = Math.max(0, Math.min(D.n - 1, i));
-    const x = D.dias[i];
-    cruz.setAttribute('x1', xMed(i));
-    cruz.setAttribute('x2', xMed(i));
-    cruz.setAttribute('visibility', i === iHoy ? 'hidden' : 'visible');
+    actual = i = Math.max(0, Math.min(meses.length - 1, i));
+    const k = meses[i];
+    cruz.setAttribute('x1', x(i));
+    cruz.setAttribute('x2', x(i));
+    cruz.setAttribute('visibility', 'visible');
     lectura.replaceChildren(
-      el('div', { class: 'g-dia' }, `Al ${x.d} ${mesCorto}${i === iHoy ? ' (hoy)' : ''}`),
-      el('div', { class: 'g-celdas' },
-        celda('Gastado', x.real ? dinero(x.gastado) : '—', 'solida'),
-        celda('Presupuesto', dinero(x.pres), 'raya'),
-        celda('Tope', dinero(D.tope), 'raya'),
-        celda('Pagado', x.real ? dinero(x.pagado) : '—', 'solida'),
-        celda('Meta', dinero(x.meta), 'raya'),
-        x.atraso > 0 ? celda('Atrasado', dinero(x.atraso), 'malo') : el('div')));
+      el('div', { class: 'g-dia' }, `Al cierre de ${nombreLargo(k)}${i === iHoy ? ' (este mes)' : ''}`),
+      el('div', { class: 'g-filas' },
+        real[k] != null ? el('div', { class: 'g-fila-v' }, el('span', null, el('i', { class: 'g-key real' }), 'Lo real'), el('b', null, dinero(real[k]))) : null,
+        series.map(s => el('div', { class: 'g-fila-v' }, el('span', null, el('i', { class: `g-key ${s.cls}` }), s.nombre), el('b', null, dinero0(s.valores[k])))).reverse()));
   }
   const indice = e => {
     const r = svg.getBoundingClientRect();
-    return Math.floor(((e.clientX - r.left) * W / r.width - x0) / slot);
+    return Math.round(((e.clientX - r.left) * W / r.width - x0) / ((x1 - x0) / (meses.length - 1)));
   };
   zona.addEventListener('pointermove', e => mostrar(indice(e)));
   zona.addEventListener('pointerdown', e => mostrar(indice(e)));
   zona.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') mostrar(inicial); });
+  const caja = el('div', {
+    class: 'graf', tabindex: '0', role: 'group',
+    'aria-label': `Lo que debes en tarjetas, mes a mes. ${series.map(s => `${s.nombre}: ${dinero0(s.valores[meses[meses.length - 1]])} al final`).join('. ')}. Usa las flechas para ver cada mes.`,
+  }, svg, lectura);
   caja.addEventListener('keydown', e => {
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); mostrar(actual + (e.key === 'ArrowLeft' ? -1 : 1)); }
-    if (e.key === 'Escape') mostrar(inicial);
   });
   mostrar(inicial);
 
-  // Los mismos datos en tabla
-  const cambia = (x, i) => {
-    const a = D.dias[i - 1];
-    return i === 0 || i === iHoy || i === D.n - 1 || !a || x.gastado !== a.gastado || x.pagado !== a.pagado || x.meta !== a.meta;
-  };
   const tabla = el('table', { class: 'tabla' },
-    el('thead', null, el('tr', null, el('th', null, 'Día'), el('th', null, 'Gastado'), el('th', null, 'Presupuesto'), el('th', null, 'Pagado'), el('th', null, 'Meta'))),
-    el('tbody', null, D.dias.filter(cambia).map(x => el('tr', null,
-      el('td', null, `${x.d} ${mesCorto}`),
-      el('td', null, x.real ? dinero(x.gastado) : '—'),
-      el('td', null, dinero(x.pres)),
-      el('td', null, x.real ? dinero(x.pagado) : '—'),
-      el('td', null, dinero(x.meta))))));
+    el('thead', null, el('tr', null, el('th', null, 'Mes'), el('th', null, 'Real'), series.map(s => el('th', null, s.nombre)))),
+    el('tbody', null, meses.map(k => el('tr', null,
+      el('td', null, `${mesCorto(k)} ${k.slice(2, 4)}`),
+      el('td', null, real[k] != null ? dinero0(real[k]) : '—'),
+      series.map(s => el('td', null, dinero0(s.valores[k])))))));
 
   return [
-    el('p', { class: 'nota' }, 'Columnas: lo que llevas gastado. Línea: lo que ya pagaste. Rayas: tu tope, tu presupuesto y la meta de pagos. Desliza el dedo para ver cada día.'),
+    el('div', { class: 'g-leyenda' }, el('span', null, el('i', { class: 'g-key real' }), 'Lo real: lo que llevas'), el('span', null, 'Desliza el dedo para ver cada mes')),
     caja,
-    el('details', null, el('summary', null, 'Ver los datos'),
-      el('p', { class: 'nota' }, `Tope: ${dinero(D.tope)} · Presupuesto: ${dinero(D.presupuesto)}. Montos acumulados al final de cada día.`),
-      tabla),
+    M.nota ? el('p', { class: 'nota' }, M.nota) : null,
+    el('details', null, el('summary', null, 'Ver tabla'), tabla),
   ];
 }
 
@@ -687,8 +709,16 @@ function vInicio() {
       kv('Lo que entra en el mes', dinero(r2(c.ingPlan + c.ingExtra))),
       kv('Pagos fijos', '−' + dinero(r2(c.pagPlan + c.pagExtra))),
       c.apartado ? kv('Apartado para ahorro', '−' + dinero(c.apartado)) : null,
+      c.paraMeta ? kv('Apartado para tus tarjetas', '−' + dinero(c.paraMeta)) : null,
       kv('Tu tope para gastar', dinero(c.maximo), 'total'),
-      el('p', null, 'Es lo que te queda para el día a día: comida, combustible, salidas.'))));
+      el('p', null, 'Es lo que te queda para el día a día: comida, combustible, salidas.'),
+      S.meta ? el('p', null, 'Lo que ganas por fuera no sube este número: se aparta para el abono a tus tarjetas que pide tu meta.') : null)));
+
+  // La meta del mes y cómo va el año
+  const meta = tarjetaMeta(mesVista);
+  if (meta) out.push(meta);
+  const anio = graficoAnio();
+  if (anio) out.push(seccion(S.meta.titulo || 'Lo que debes en tarjetas', anio));
 
   // Cómo cierra el mes
   const hechos = c.pagos.filter(x => x.estado === 'listo').length;
@@ -718,10 +748,6 @@ function vInicio() {
       c.pagos.length ? el('span', { class: 'etq' + (vencidos ? ' malo' : hechos === c.pagos.length ? ' bien' : '') }, icono(vencidos ? 'triangle-alert' : 'circle-check'),
         `Pagos ${hechos} de ${c.pagos.length}${vencidos ? ` · ${vencidos} atrasado${vencidos > 1 ? 's' : ''}` : ''}`) : null,
       c.ritmo != null ? el('span', { class: 'etq' + (c.ritmo > c.presupuesto ? ' malo' : '') }, icono('flame'), `A tu ritmo: ${dinero(c.ritmo)}`) : null)));
-
-  // Gráfico del mes
-  const graf = graficoMes(c);
-  if (graf) out.push(seccion('Cómo va tu mes', graf));
 
   // Pagos e ingresos del plan
   if (c.items.length) out.push(seccion('Pagos e ingresos', el('div', { class: 'lista' }, c.items.map(filaItem))));
@@ -1307,7 +1333,7 @@ function iniciar() {
 if (typeof document !== 'undefined') iniciar();
 if (typeof module !== 'undefined') {
   module.exports = {
-    cierre, itemsDelMes, atrasados, saldoCuenta, saldoDeuda, datosGrafico, ticksY, parseMonto, progresoMeta, sumarMes,
+    cierre, itemsDelMes, atrasados, saldoCuenta, saldoDeuda, avanceMeta, realMeta, ticksY, parseMonto, progresoMeta, sumarMes,
     usar(estado, hoy) { S = normalizar(estado); hoyFijo = hoy || null; },
   };
 }
