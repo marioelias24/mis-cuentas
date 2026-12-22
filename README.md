@@ -28,6 +28,10 @@ El archivo de plan puede traer un bloque `meta`, que se arma en la computadora:
 
 Lo ganado por fuera primero cubre lo que le falta al mes. Lo que sobre se aparta para el abono extra a las tarjetas que pide la meta del mes, y no sube el tope para gastar.
 
+## Fotos
+
+Cada movimiento puede llevar una foto (por ejemplo, el recibo). La app la achica antes de guardarla y la deja en el teléfono (IndexedDB), aparte de los datos. La copia de respaldo incluye las fotos, y al importarla vuelven.
+
 ## Copias y cuadre
 
 **Ajustes → Descargar copia** guarda un `.json` con todo. Al importarlo de nuevo, se conservan los movimientos registrados después de exportar esa copia.

@@ -3,7 +3,7 @@
  * Mis cuentas: registro de gastos y cierre mensual.
  * Los datos se guardan solo en este dispositivo (localStorage). No hay servidor.
  */
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 const KEY = 'mis-cuentas:v1';
 let hoyFijo = null; // solo para pruebas
 
@@ -433,7 +433,9 @@ function filaMov(m) {
   return fila({
     ico: iconoMov(m), titulo, sub, onclick: () => abrirMov(m),
     monto: sg + dinero(m.monto), montoCls: m.tipo === 'ingreso' ? 'ingreso' : '',
-    extra: m.ok ? el('span', { class: 'ok' }, '✓ cuadrado') : null,
+    extra: m.ok || m.foto ? el('span', { class: 'fila-marcas' },
+      m.foto ? el('span', { class: 'con-foto', title: 'Tiene foto' }, icono('camera')) : null,
+      m.ok ? el('span', { class: 'ok' }, '✓ cuadrado') : null) : null,
   });
 }
 
@@ -848,11 +850,21 @@ function vMovs() {
     nuevo.focus();
     nuevo.setSelectionRange(pos, pos);
   });
+  // Agrupados por día, con lo gastado ese día a la derecha.
   const grupos = [];
   let dia = '';
   for (const m of vistos) {
     const d = m.fecha.slice(0, 10);
-    if (d !== dia) { dia = d; grupos.push(el('div', { class: 'dia' }, fechaCorta(d))); }
+    if (d !== dia) {
+      dia = d;
+      const delDia = vistos.filter(x => x.fecha.slice(0, 10) === d);
+      const gastado = suma(delDia.filter(x => x.tipo === 'gasto'), x => x.monto);
+      const entro = suma(delDia.filter(x => x.tipo === 'ingreso'), x => x.monto);
+      grupos.push(el('div', { class: 'dia' }, el('span', null, fechaCorta(d)),
+        el('span', { class: 'dia-total' },
+          entro ? el('span', { class: 'ingreso' }, '+' + dinero(entro)) : null,
+          gastado ? el('span', null, '−' + dinero(gastado)) : null)));
+    }
     grupos.push(filaMov(m));
   }
   return [
@@ -864,6 +876,60 @@ function vMovs() {
     seccion(null, vistos.length ? el('div', { class: 'lista' }, grupos) : el('p', { class: 'vacio' }, f ? 'Nada coincide.' : 'Sin movimientos en este mes. Toca + para registrar uno.')),
   ];
 }
+
+// ---------- Fotos de los movimientos ----------
+// Se guardan en el teléfono (IndexedDB), aparte de los datos: pesan más de lo que cabe en localStorage.
+const FOTOS = (() => {
+  let db = null;
+  const abrir = () => db || (db = new Promise((ok, mal) => {
+    const r = indexedDB.open(KEY + ':fotos', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('fotos');
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => { db = null; mal(r.error); };
+  }));
+  const con = async (modo, fn) => {
+    const d = await abrir();
+    return new Promise((ok, mal) => {
+      const t = d.transaction('fotos', modo);
+      const res = fn(t.objectStore('fotos'));
+      t.oncomplete = () => ok(typeof res === 'function' ? res() : res && res.result);
+      t.onerror = () => mal(t.error);
+    });
+  };
+  return {
+    leer: id => con('readonly', st => st.get(id)),
+    guardar: (id, blob) => con('readwrite', st => st.put(blob, id)),
+    borrar: id => con('readwrite', st => st.delete(id)),
+    todas: () => con('readonly', st => { const k = st.getAllKeys(), v = st.getAll(); return () => k.result.map((id, i) => [id, v.result[i]]); }),
+  };
+})();
+
+// Achica la foto (lado mayor de 1280 px, JPEG) para que no llene el teléfono.
+async function comprimirFoto(file) {
+  let img = await createImageBitmap(file, { imageOrientation: 'from-image' }).catch(() => null);
+  if (!img) {
+    img = await new Promise((ok, mal) => { const i = new Image(); i.onload = () => ok(i); i.onerror = mal; i.src = URL.createObjectURL(file); });
+  }
+  const k = Math.min(1, 1280 / Math.max(img.width, img.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(img.width * k);
+  c.height = Math.round(img.height * k);
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+  return new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.72));
+}
+
+// La foto a pantalla completa, en su propia capa encima del formulario.
+function verFoto(url) {
+  const v = el('dialog', { class: 'visor' },
+    el('img', { src: url, alt: 'Foto del movimiento' }),
+    el('button', { class: 'redondo visor-x', type: 'button', 'aria-label': 'Cerrar foto', onclick: () => v.close() }, icono('x')));
+  v.addEventListener('click', e => { if (e.target === v || e.target.tagName === 'IMG') v.close(); });
+  v.addEventListener('close', () => v.remove());
+  document.body.append(v);
+  v.showModal();
+}
+
+const aDataURL = blob => new Promise((ok, mal) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = mal; r.readAsDataURL(blob); });
 
 // ---------- formularios ----------
 function abrirDialogo(titulo, cuerpo, acciones) {
@@ -921,6 +987,43 @@ function abrirMov(mov, preset) {
     ...resto,
   };
   if (planItem) aplicarPlan(d, planItem, periodo);
+  // Foto: undefined = sin cambios; null = se quitó; Blob = nueva.
+  let fotoNueva;
+  let urlFoto = null;
+  let fotoFalta = false;
+  if (mov && mov.foto) {
+    FOTOS.leer(mov.id).then(b => {
+      if (fotoNueva !== undefined) return;
+      if (b) urlFoto = URL.createObjectURL(b); else fotoFalta = true;
+      pintarFoto();
+    }).catch(() => { fotoFalta = true; pintarFoto(); });
+  }
+  let cajaFoto = null;
+  function pintarFoto() {
+    if (!cajaFoto) return;
+    const elegir = el('input', { type: 'file', accept: 'image/*', hidden: true });
+    elegir.addEventListener('change', async e => {
+      const f = e.target.files[0];
+      if (!f) return;
+      try {
+        fotoNueva = await comprimirFoto(f);
+        if (urlFoto) URL.revokeObjectURL(urlFoto);
+        urlFoto = URL.createObjectURL(fotoNueva);
+        pintarFoto();
+      } catch (err) { toast('No se pudo leer esa foto'); }
+    });
+    const hayFoto = urlFoto && fotoNueva !== null;
+    const tieneSinCargar = !hayFoto && mov && mov.foto && fotoNueva === undefined && !fotoFalta;
+    cajaFoto.replaceChildren(hayFoto
+      ? el('div', { class: 'foto-fila' },
+        el('button', { class: 'foto-mini', type: 'button', onclick: () => verFoto(urlFoto), 'aria-label': 'Ver foto' }, el('img', { src: urlFoto, alt: '' })),
+        el('button', { class: 'boton', type: 'button', onclick: () => elegir.click() }, 'Cambiar'),
+        el('button', { class: 'boton peligro', type: 'button', onclick: () => { fotoNueva = null; pintarFoto(); } }, 'Quitar'),
+        elegir)
+      : tieneSinCargar
+        ? el('p', { class: 'nota' }, 'Cargando foto…')
+        : el('button', { class: 'foto-agregar', type: 'button', onclick: () => elegir.click() }, icono('camera'), 'Agregar foto', elegir));
+  }
 
   function leer(form) {
     const fd = new FormData(form);
@@ -944,7 +1047,11 @@ function abrirMov(mov, preset) {
       el('span', null, t))));
     const monto = el('input', { name: 'monto', class: 'monto-input', type: 'text', inputmode: 'decimal', placeholder: '0.00', autocomplete: 'off', 'aria-label': 'Monto' });
     monto.value = d.monto === '' || d.monto == null ? '' : String(d.monto);
-    const partes = [seg, el('div', { class: 'monto-caja' }, el('span', null, '$'), monto)];
+    // El campo mide lo que su texto: así el número queda centrado y el cursor no cae encima del 0.00.
+    const medir = () => { monto.style.width = `${Math.max(4, (monto.value || '0.00').length) + 0.5}ch`; };
+    monto.addEventListener('input', medir);
+    medir();
+    const partes = [seg, el('div', { class: 'monto-caja', onclick: () => monto.focus() }, el('span', null, '$'), monto)];
 
     if (d.tipo === 'ingreso' || d.tipo === 'pago') {
       const ops = opcionesPlan(d);
@@ -975,9 +1082,15 @@ function abrirMov(mov, preset) {
       if (tj.length) partes.push(campo('¿Pagas una tarjeta?', sel('destino', [['', 'No'], ...tj.map(c => [c.id, c.nombre])], d.destino)));
       if (S.deudas.length) partes.push(campo('¿Abona a un préstamo?', sel('deuda', [['', 'No'], ...S.deudas.map(x => [x.id, x.nombre])], d.deuda)));
     }
-    const razon = el('input', { name: 'razon', type: 'text', placeholder: '¿Para qué fue?', autocomplete: 'off' });
+    const razon = el('textarea', { name: 'razon', rows: 2, placeholder: '¿Para qué fue?', class: 'crece', maxlength: 500 });
     razon.value = d.razon || '';
-    partes.push(campo('Razón', razon));
+    const ajustar = () => { razon.style.height = 'auto'; razon.style.height = Math.min(razon.scrollHeight + 2, 180) + 'px'; };
+    razon.addEventListener('input', ajustar);
+    requestAnimationFrame(ajustar);
+    partes.push(campo('Descripción', razon));
+    cajaFoto = el('div', { class: 'foto-caja' });
+    pintarFoto();
+    partes.push(campo('Foto', cajaFoto));
     const fecha = el('input', { name: 'fecha', type: 'datetime-local' });
     fecha.value = d.fecha;
     partes.push(campo('Fecha y hora', fecha));
@@ -988,6 +1101,7 @@ function abrirMov(mov, preset) {
       el('button', { class: 'boton', type: 'button', onclick: cerrar }, 'Cancelar'),
       el('button', { class: 'boton primario', type: 'submit' }, 'Guardar')]);
     form.addEventListener('submit', e => { e.preventDefault(); guardarMov(form); });
+    dlg.addEventListener('close', () => { if (urlFoto) URL.revokeObjectURL(urlFoto); }, { once: true });
     if (nuevo && monto.value === '') setTimeout(() => monto.focus(), 60);
   }
 
@@ -1014,8 +1128,15 @@ function abrirMov(mov, preset) {
       periodo: conPlan ? (d.periodo || mesDe(d.fecha)) : '',
       razon: String(d.razon || '').trim(),
       ok: !!d.ok,
+      foto: fotoNueva ? true : fotoNueva === null ? false : !!(mov && mov.foto),
     };
     if (mov) Object.assign(mov, m); else S.movs.push(m);
+    const destino = mov || m;
+    if (fotoNueva) {
+      FOTOS.guardar(m.id, fotoNueva).catch(() => { destino.foto = false; guardar(); render(); toast('No se pudo guardar la foto'); });
+    } else if (fotoNueva === null) {
+      FOTOS.borrar(m.id).catch(() => {});
+    }
     localStorage.setItem(KEY + ':cuenta', m.cuenta);
     guardar();
     cerrar();
@@ -1027,6 +1148,7 @@ function abrirMov(mov, preset) {
   function borrarMov() {
     if (!confirm('¿Borrar este movimiento?')) return;
     S.movs = S.movs.filter(x => x !== mov);
+    if (mov.foto) FOTOS.borrar(mov.id).catch(() => {});
     guardar();
     cerrar();
     render();
@@ -1229,7 +1351,15 @@ async function exportar(compartir) {
   S.ultimoRespaldo = new Date().toISOString();
   guardar();
   const nombre = `mis-cuentas-${hoyISO()}.json`;
-  const archivo = new File([JSON.stringify({ ...S, exportado: S.ultimoRespaldo, app: VERSION }, null, 1)], nombre, { type: 'application/json' });
+  // La copia lleva las fotos (de los movimientos que siguen existiendo), para no perderlas si cambias de teléfono.
+  const fotos = {};
+  try {
+    const ids = new Set(S.movs.filter(m => m.foto).map(m => m.id));
+    for (const [id, blob] of await FOTOS.todas()) if (ids.has(id)) fotos[id] = await aDataURL(blob);
+  } catch (e) { /* sin fotos */ }
+  const datos = { ...S, exportado: S.ultimoRespaldo, app: VERSION };
+  if (Object.keys(fotos).length) datos.fotos = fotos;
+  const archivo = new File([JSON.stringify(datos, null, 1)], nombre, { type: 'application/json' });
   if (compartir && navigator.canShare && navigator.canShare({ files: [archivo] })) {
     try {
       await navigator.share({ files: [archivo], title: nombre });
@@ -1263,8 +1393,13 @@ async function importar(file) {
   const desde = d.exportado ? Date.parse(d.exportado) : Infinity;
   const ids = new Set(d.movs.map(m => m.id));
   const nuevos = S.movs.filter(m => !ids.has(m.id) && (m.creado || 0) > desde);
+  const fotos = d.fotos && typeof d.fotos === 'object' ? d.fotos : {};
   delete d.exportado;
   delete d.app;
+  delete d.fotos;
+  for (const [id, url] of Object.entries(fotos)) {
+    try { await FOTOS.guardar(id, await (await fetch(url)).blob()); } catch (e) { /* esa foto no se pudo restaurar */ }
+  }
   S = normalizar(d);
   S.movs.push(...nuevos);
   guardar();
